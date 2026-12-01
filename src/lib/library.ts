@@ -9,6 +9,7 @@ import {
   markNewDoc,
   prefetchHeaders,
   saveDoc,
+  startupReadDone,
 } from "./cloud-storage";
 
 /**
@@ -66,17 +67,21 @@ const docName = (playlistId: string) => `pl_${playlistId}`;
  * Every playlist starts with an empty track list and stays "loading" until its loader reports done.
  */
 export async function loadLibraryIndex(): Promise<PersonalLibrary> {
-  const { lib } = await loadDocs<LibDoc>(["lib"]);
-  if (!lib) {
-    return { playlists: [], inboxId: null, groups: [], hiddenGroups: [] };
+  try {
+    const { lib } = await loadDocs<LibDoc>(["lib"]);
+    if (!lib) {
+      return { playlists: [], inboxId: null, groups: [], hiddenGroups: [] };
+    }
+    await prefetchHeaders(lib.playlists.map((playlist) => docName(playlist.id)));
+    return {
+      playlists: lib.playlists.map((meta) => ({ ...meta, tracks: [] })),
+      inboxId: lib.inboxId,
+      groups: lib.groups ?? [],
+      hiddenGroups: lib.hiddenGroups ?? [],
+    };
+  } finally {
+    startupReadDone(); // settings (language, player spot) may load now
   }
-  await prefetchHeaders(lib.playlists.map((playlist) => docName(playlist.id)));
-  return {
-    playlists: lib.playlists.map((meta) => ({ ...meta, tracks: [] })),
-    inboxId: lib.inboxId,
-    groups: lib.groups ?? [],
-    hiddenGroups: lib.hiddenGroups ?? [],
-  };
 }
 
 /**

@@ -324,7 +324,23 @@ export function markNewDoc(name: string) {
 
 /** Small standalone settings (e.g. UI language) that live outside the document scheme. */
 export const SETTING_KEYS = ["lang", "diag", "resume"] as const;
+
+/**
+ * Settings are optional, so their reads wait until the playlist index has been read: CloudStorage
+ * requests run one at a time, and a slow or silent client would otherwise hold the index (and the
+ * whole start screen) behind them. Gives up waiting after a while so settings still load.
+ */
+let releaseSettings: () => void = () => undefined;
+const settingsGate = new Promise<void>((resolve) => {
+  releaseSettings = resolve;
+  setTimeout(resolve, 20_000);
+});
+export function startupReadDone() {
+  releaseSettings();
+}
+
 export async function loadSetting(key: (typeof SETTING_KEYS)[number]) {
+  await settingsGate;
   return (await kv.get([key]))[key] || null;
 }
 export function saveSetting(key: (typeof SETTING_KEYS)[number], value: string) {

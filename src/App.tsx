@@ -57,6 +57,12 @@ export default function App() {
 
   const [session, setSession] = useState<{ user: SessionUser; botUsername?: string } | null>(null);
   const [fatal, setFatal] = useState<string | null>(null);
+  /** Startup is taking long (Telegram slow to answer CloudStorage): offer a retry instead of a bare spinner. */
+  const [slowStart, setSlowStart] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setSlowStart(true), 8_000);
+    return () => clearTimeout(timer);
+  }, []);
   const [library, setLibrary] = useState<PersonalLibrary | null>(null);
   const libraryRef = useRef<PersonalLibrary | null>(null);
   const [groups, setGroups] = useState<Record<string, GroupView>>({});
@@ -270,11 +276,21 @@ export default function App() {
       const inboxRequest = api.getInbox();
       inboxRequest.catch(() => undefined);
 
+      const startedAt = Date.now();
       let lib: PersonalLibrary;
       try {
         lib = await loadLibraryIndex();
       } catch (error) {
         setFatal(`${tRef.current("app.cantLoad")} ${errorText(error)}`);
+        // Send the failure to the server log, so a phone that can't start can still be diagnosed.
+        const webApp = getWebApp();
+        void api
+          .report("startup-load", error instanceof Error ? `${error.name}: ${error.message}` : String(error), {
+            version: webApp?.version ?? null,
+            platform: webApp?.platform ?? null,
+            seconds: Math.round((Date.now() - startedAt) / 1000),
+          })
+          .catch(() => undefined);
         return;
       }
       libraryRef.current = lib;
@@ -692,6 +708,9 @@ export default function App() {
         <Icon name="music" size={36} />
         <h1>Tapehouse</h1>
         <p>{fatal}</p>
+        <button type="button" className="button button--primary" onClick={() => window.location.reload()}>
+          {t("app.retry")}
+        </button>
       </main>
     );
   }
@@ -700,6 +719,14 @@ export default function App() {
     return (
       <main className="screen-message">
         <div className="spinner" aria-label={t("app.loading")} />
+        {slowStart && (
+          <>
+            <p>{t("app.slow")}</p>
+            <button type="button" className="button" onClick={() => window.location.reload()}>
+              {t("app.retry")}
+            </button>
+          </>
+        )}
       </main>
     );
   }
