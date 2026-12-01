@@ -35,7 +35,13 @@ async function request<T>(path: string, init?: { method?: string; body?: unknown
 }
 
 export const api = {
-  getInbox: () => request<InboxResponse>("/api/inbox"),
+  getInbox: (onlyInbox = false) => request<InboxResponse>(onlyInbox ? "/api/inbox?only=inbox" : "/api/inbox"),
+  /** Prepares a track for Telegram's "share to chat" picker; returns the prepared message id. */
+  prepareShare: (track: Track) =>
+    request<{ id: string }>("/api/share", {
+      method: "POST",
+      body: { fileId: track.fileId, sig: track.sig, kind: track.kind, title: track.title },
+    }),
   ackInbox: (trackIds: string[]) =>
     request<{ remaining: number }>("/api/inbox", { method: "POST", body: { trackIds } }),
   getGroup: (chatId: string) => request<GroupLibrary>(`/api/group?chat=${encodeURIComponent(chatId)}`),

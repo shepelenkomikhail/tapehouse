@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { InboxResponse } from "../shared/types.js";
 import { checkChatMember, getBotUsername } from "../server/bot/telegram-api.js";
 import { acknowledgeInbox, listSharedChats, readInbox } from "../server/lib/blob-store.js";
-import { HttpError, requireUser, route } from "./_lib/http.js";
+import { HttpError, queryParam, requireUser, route } from "./_lib/http.js";
 
 const ackSchema = z.object({ trackIds: z.array(z.string().max(32)).max(1000) });
 
@@ -31,6 +31,10 @@ export default route(["GET", "POST"], async (request) => {
   const user = requireUser(request);
 
   if (request.method === "GET") {
+    // ?only=inbox: the app checking for new tracks while open; skips the slower chat lookups.
+    if (queryParam(request, "only") === "inbox") {
+      return { user, inbox: await readInbox(user.id), sharedChats: [] } satisfies InboxResponse;
+    }
     const [inbox, botUsername, sharedChats] = await Promise.all([
       readInbox(user.id),
       getBotUsername(),

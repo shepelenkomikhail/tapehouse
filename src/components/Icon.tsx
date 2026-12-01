@@ -23,11 +23,16 @@ const PATHS = {
   info: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18ZM12 16.5v-5M12 7.5h.01",
   merge: "M6 4v4a4 4 0 0 0 4 4h4a4 4 0 0 1 4 4v4M18 4v4a4 4 0 0 1-4 4M6 20v-4",
   library: "M4 4h3v16H4zM9.5 4h3v16h-3zM15 5.2l2.9-.8 3.6 14.5-2.9.8z",
+  heart: "M12 20.3s-7.6-4.6-9.3-9.4C1.6 7.7 3.6 4.4 7.1 4.4c2.1 0 3.7 1.1 4.9 2.9 1.2-1.8 2.8-2.9 4.9-2.9 3.5 0 5.5 3.3 4.4 6.5-1.7 4.8-9.3 9.4-9.3 9.4Z",
+  heartFilled: "M12 20.3s-7.6-4.6-9.3-9.4C1.6 7.7 3.6 4.4 7.1 4.4c2.1 0 3.7 1.1 4.9 2.9 1.2-1.8 2.8-2.9 4.9-2.9 3.5 0 5.5 3.3 4.4 6.5-1.7 4.8-9.3 9.4-9.3 9.4Z",
+  share: "M12 3v12M7.5 7.5 12 3l4.5 4.5M5 12v7a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-7",
+  queue: "M4 6h11M4 11h11M4 16h6M15 14.5v6l5-3z",
+  playNext: "M4 6h11M4 11h7M4 16h7M17 12v8M13 16h8",
 } as const;
 
 export type IconName = keyof typeof PATHS;
 
-const FILLED: IconName[] = ["play", "pause", "next", "prev", "send"];
+const FILLED: IconName[] = ["play", "pause", "next", "prev", "send", "heartFilled"];
 
 export function Icon({ name, size = 20 }: { name: IconName; size?: number }) {
   const filled = FILLED.includes(name);

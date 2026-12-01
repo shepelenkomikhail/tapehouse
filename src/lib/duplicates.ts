@@ -6,6 +6,19 @@ const normalize = (text: string) => text.normalize("NFKC").toLocaleLowerCase().r
 /** The same audio file (re-sent or forwarded copies share it). */
 export const fileKey = (track: Track) => track.fileUniqueId ?? track.fileId;
 
+/** The same song by name: title + performer ignoring case and spacing (null without a title). */
+export const songName = (track: Track) => {
+  const title = normalize(track.title);
+  return title ? `${title}|${normalize(track.performer)}` : null;
+};
+
+/** Two copies of one song: the same file, or the same name with (nearly) the same length. */
+export const sameSong = (a: Track, b: Track) =>
+  fileKey(a) === fileKey(b) ||
+  (songName(a) !== null &&
+    songName(a) === songName(b) &&
+    (!a.durationSec || !b.durationSec || Math.abs(a.durationSec - b.durationSec) <= 3));
+
 /**
  * Groups tracks that are copies of each other: the same file, OR the same title + performer
  * (ignoring case). Groups keep playlist order, so the first track is the one to keep by default.

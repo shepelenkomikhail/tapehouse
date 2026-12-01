@@ -7,7 +7,7 @@ import { loadSetting, saveSetting } from "../lib/cloud-storage";
 export type PlaylistRef =
   | { kind: "personal"; playlistId: string }
   | { kind: "group"; chatId: string; playlistId: string }
-  /** "All music": every track from every playlist, each file once. Read-only, built on the fly. */
+  /** "All music": every song from every playlist, once. Read-only, built on the fly. */
   | { kind: "all"; playlistId: "all" };
 
 export const ALL_REF: PlaylistRef = { kind: "all", playlistId: "all" };
@@ -22,7 +22,14 @@ export function sameRef(a: PlaylistRef | null, b: PlaylistRef | null) {
   );
 }
 
+/** One entry of the play queue. `key` is unique even when the same track is queued twice. */
+export interface QueueItem {
+  key: string;
+  track: Track;
+}
+
 export interface PlayerState {
+  /** The playlist the music came from (for "playing here" marks); the queue may differ from it. */
   source: PlaylistRef | null;
   track: Track | null;
   playing: boolean;
@@ -32,10 +39,10 @@ export interface PlayerState {
   error: string | null;
   /** Plays in a random order for this session only; the playlist's saved order is untouched. */
   shuffle: boolean;
+  /** What plays, in order: tracks before `currentKey` were played, the ones after are up next. */
+  queue: QueueItem[];
+  currentKey: string | null;
 }
-
-const refKey = (ref: PlaylistRef) =>
-  ref.kind === "group" ? `g:${ref.chatId}:${ref.playlistId}` : ref.kind === "all" ? "all" : `p:${ref.playlistId}`;
 
 /** Where listening stopped, so reopening the app shows the player ready to continue. */
 interface ResumePoint {
@@ -83,23 +90,39 @@ function writeLocalResume(value: ResumePoint | null) {
   }
 }
 
-/** Current track first, the rest smart-shuffled (no artist twice in a row when avoidable). */
-function shuffledOrder(playlist: Playlist, firstId?: string) {
-  const rest = playlist.tracks.filter((track) => track.id !== firstId);
-  return [...(firstId ? [firstId] : []), ...smartShuffle(rest).map((track) => track.id)];
+/** Queue items for a playlist's tracks; their key is the track id, so they can be matched later. */
+const itemsOf = (tracks: Track[]): QueueItem[] => tracks.map((track) => ({ key: track.id, track }));
+
+/** Smart-shuffles queue items (no artist twice in a row when avoidable). */
+function shuffleItems(items: QueueItem[]) {
+  const byTrack = new Map<Track, QueueItem[]>();
+  for (const item of items) {
+    byTrack.set(item.track, [...(byTrack.get(item.track) ?? []), item]);
+  }
+  return smartShuffle(items.map((item) => item.track)).map((track) => byTrack.get(track)!.shift()!);
 }
 
+const sameItems = (a: QueueItem[], b: QueueItem[]) =>
+  a.length === b.length && a.every((item, index) => item.key === b[index].key && item.track === b[index].track);
+
+let extraCounter = 0;
+/** Key for a track added by hand (Play next), unique even if that track is already queued. */
+const extraKey = () => `next:${(extraCounter += 1)}`; // track ids never contain ":"
+
 /**
- * Plays a playlist with a single <audio> element. Normally the queue is the *current* order of the
- * source playlist, so reordering while listening changes what plays next. With shuffle on, a random
- * order is kept in memory only (tracks added meanwhile are appended, removed ones skipped).
+ * Plays a queue of tracks with a single <audio> element.
+ *
+ * Starting a playlist fills the queue from it (or from the search results it was started from).
+ * Until the queue is edited by hand it follows its playlist, so reordering the playlist or tracks
+ * that are still loading change what plays next. After a hand edit (reorder, Play next, remove)
+ * the queue keeps its own order, and only tracks newly added to the playlist are appended.
  */
 export function usePlayer(resolve: (ref: PlaylistRef) => Playlist | undefined) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const resolveRef = useRef(resolve);
   resolveRef.current = resolve;
 
-  const [state, setState] = useState<PlayerState>({
+  const [state, setStateRaw] = useState<PlayerState>({
     source: null,
     track: null,
     playing: false,
@@ -108,32 +131,27 @@ export function usePlayer(resolve: (ref: PlaylistRef) => Playlist | undefined) {
     duration: 0,
     error: null,
     shuffle: false,
+    queue: [],
+    currentKey: null,
   });
   const stateRef = useRef(state);
   stateRef.current = state;
-  const orderRef = useRef<{ key: string; ids: string[] } | null>(null);
+  /** Updates state and the ref at once, so several calls in a row see each other's changes. */
+  const setState = useCallback((update: (current: PlayerState) => PlayerState) => {
+    stateRef.current = update(stateRef.current);
+    setStateRaw(stateRef.current);
+  }, []);
+
+  /** The playlist the queue follows (null for a queue of search results), and whether it was edited. */
+  const followRef = useRef<{ source: PlaylistRef | null; edited: boolean }>({ source: null, edited: false });
+  /** The queue in its unshuffled order, so turning shuffle off restores it. */
+  const baseRef = useRef<QueueItem[]>([]);
   /** A saved spot waiting for its playlist to load (group playlists arrive after startup). */
   const pendingResumeRef = useRef<ResumePoint | null>(null);
   /** Position to jump to once the restored track's audio is loaded. */
   const pendingSeekRef = useRef<number | null>(null);
   /** Set once the user does anything with the player; until then a restored spot isn't re-saved. */
   const interactedRef = useRef(false);
-
-  /** The play order for a source: the shuffled order if active, otherwise the playlist order. */
-  const queueFor = useCallback((source: PlaylistRef, playlist: Playlist) => {
-    const order = orderRef.current;
-    if (!stateRef.current.shuffle || !order || order.key !== refKey(source)) {
-      return playlist.tracks;
-    }
-    const listed = new Set(order.ids);
-    const added = playlist.tracks.filter((track) => !listed.has(track.id));
-    if (added.length > 0) {
-      // Tracks that arrived later (e.g. a big playlist still loading) join the random order too.
-      order.ids = [...order.ids, ...smartShuffle(added).map((track) => track.id)];
-    }
-    const byId = new Map(playlist.tracks.map((track) => [track.id, track]));
-    return order.ids.map((id) => byId.get(id)).filter((track): track is Track => Boolean(track));
-  }, []);
 
   const getAudio = useCallback(() => {
     if (!audioRef.current) {
@@ -143,27 +161,37 @@ export function usePlayer(resolve: (ref: PlaylistRef) => Playlist | undefined) {
     return audioRef.current;
   }, []);
 
-  const play = useCallback(
-    (source: PlaylistRef, track: Track) => {
+  /** Fills the queue for starting `track` from `tracks` (shuffled if shuffle is on). */
+  const fillQueue = useCallback((tracks: Track[], track: Track) => {
+    let base = itemsOf(tracks);
+    if (!base.some((item) => item.key === track.id)) {
+      base = [{ key: track.id, track }, ...base];
+    }
+    baseRef.current = base;
+    if (!stateRef.current.shuffle) {
+      return base;
+    }
+    const first = base.find((item) => item.key === track.id)!;
+    return [first, ...shuffleItems(base.filter((item) => item !== first))];
+  }, []);
+
+  /** Loads and plays one queue item; the queue itself is left as it is. */
+  const start = useCallback(
+    (item: QueueItem) => {
       interactedRef.current = true;
       pendingResumeRef.current = null;
       pendingSeekRef.current = null;
-      // Starting a different playlist with shuffle on gets a fresh random order from this track.
-      if (stateRef.current.shuffle && orderRef.current?.key !== refKey(source)) {
-        const playlist = resolveRef.current(source);
-        orderRef.current = playlist ? { key: refKey(source), ids: shuffledOrder(playlist, track.id) } : null;
-      }
       const audio = getAudio();
-      const url = streamUrl(track);
+      const url = streamUrl(item.track);
       if (!audio.src.endsWith(url)) {
         audio.src = url;
       }
       setState((current) => ({
         ...current,
-        source,
-        track,
+        track: item.track,
+        currentKey: item.key,
         time: 0,
-        duration: track.durationSec,
+        duration: item.track.durationSec,
         buffering: true,
         error: null,
       }));
@@ -174,42 +202,119 @@ export function usePlayer(resolve: (ref: PlaylistRef) => Playlist | undefined) {
         setState((current) => ({ ...current, playing: false, buffering: false }));
       });
     },
-    [getAudio],
+    [getAudio, setState],
   );
+
+  /**
+   * Plays `track` from a playlist. With `tracks` (e.g. the search results it was picked from) the
+   * queue is exactly those tracks; otherwise it's the whole playlist and follows it.
+   */
+  const play = useCallback(
+    (source: PlaylistRef, track: Track, options?: { tracks?: Track[] }) => {
+      const tracks = options?.tracks ?? resolveRef.current(source)?.tracks ?? [track];
+      followRef.current = { source: options?.tracks ? null : source, edited: false };
+      const queue = fillQueue(tracks, track);
+      setState((current) => ({ ...current, source, queue }));
+      start(queue.find((item) => item.key === track.id)!);
+    },
+    [fillQueue, setState, start],
+  );
+
+  const indexOfCurrent = () => {
+    const { queue, currentKey } = stateRef.current;
+    return queue.findIndex((item) => item.key === currentKey);
+  };
 
   const step = useCallback(
     (offset: 1 | -1) => {
-      const { source, track } = stateRef.current;
-      if (!source || !track) {
-        return;
-      }
-      const playlist = resolveRef.current(source);
-      if (!playlist) {
-        return;
-      }
-      const queue = queueFor(source, playlist);
-      const index = queue.findIndex((item) => item.id === track.id);
-      const next = queue[index + offset];
+      const { queue } = stateRef.current;
+      const next = queue[indexOfCurrent() + offset];
       if (next) {
-        play(source, next);
+        start(next);
       } else if (offset === 1) {
         getAudio().pause();
       }
     },
-    [getAudio, play, queueFor],
+    [getAudio, start],
+  );
+
+  /** Plays a queue item right away (tapped in the queue list), keeping the queue as it is. */
+  const jumpTo = useCallback(
+    (key: string) => {
+      const item = stateRef.current.queue.find((entry) => entry.key === key);
+      if (item) {
+        start(item);
+      }
+    },
+    [start],
+  );
+
+  /** Puts a track right after the one playing now. Returns false when nothing is playing. */
+  const playNext = useCallback(
+    (track: Track) => {
+      const { queue, currentKey } = stateRef.current;
+      if (!currentKey) {
+        return false;
+      }
+      interactedRef.current = true;
+      const item = { key: extraKey(), track };
+      const insertAfter = (items: QueueItem[]) => {
+        const index = items.findIndex((entry) => entry.key === currentKey);
+        return index < 0 ? [...items, item] : [...items.slice(0, index + 1), item, ...items.slice(index + 1)];
+      };
+      baseRef.current = insertAfter(baseRef.current);
+      followRef.current = { ...followRef.current, edited: true };
+      setState((current) => ({ ...current, queue: insertAfter(queue) }));
+      return true;
+    },
+    [setState],
+  );
+
+  /** New queue order from the queue list (drag and drop); the same keys, rearranged. */
+  const reorderQueue = useCallback(
+    (keys: string[]) => {
+      const byKey = new Map(stateRef.current.queue.map((item) => [item.key, item]));
+      const queue = keys.map((key) => byKey.get(key)).filter((item): item is QueueItem => Boolean(item));
+      if (queue.length !== byKey.size) {
+        return;
+      }
+      interactedRef.current = true;
+      baseRef.current = queue; // a hand-made order is kept when shuffle is turned off
+      followRef.current = { ...followRef.current, edited: true };
+      setState((current) => ({ ...current, queue }));
+    },
+    [setState],
+  );
+
+  const removeFromQueue = useCallback(
+    (key: string) => {
+      if (key === stateRef.current.currentKey) {
+        return;
+      }
+      interactedRef.current = true;
+      baseRef.current = baseRef.current.filter((item) => item.key !== key);
+      followRef.current = { ...followRef.current, edited: true };
+      setState((current) => ({ ...current, queue: current.queue.filter((item) => item.key !== key) }));
+    },
+    [setState],
   );
 
   const toggleShuffle = useCallback(() => {
-    const { shuffle, source, track } = stateRef.current;
+    const { shuffle, queue, currentKey } = stateRef.current;
     interactedRef.current = true;
     if (shuffle) {
-      orderRef.current = null;
-    } else if (source) {
-      const playlist = resolveRef.current(source);
-      orderRef.current = playlist ? { key: refKey(source), ids: shuffledOrder(playlist, track?.id) } : null;
+      // Back to the playlist's (or the hand-made) order, from the track playing now.
+      setState((current) => ({ ...current, shuffle: false, queue: baseRef.current.length ? baseRef.current : queue }));
+      return;
     }
-    setState((current) => ({ ...current, shuffle: !shuffle }));
-  }, []);
+    const currentItem = queue.find((item) => item.key === currentKey);
+    const others = queue.filter((item) => item !== currentItem);
+    setState((current) => ({
+      ...current,
+      shuffle: true,
+      queue: currentItem ? [currentItem, ...shuffleItems(others)] : shuffleItems(queue),
+    }));
+  }, [setState]);
 
   /** Picks where "Play" on a whole playlist starts: a random track when shuffle is on. */
   const firstTrack = useCallback((playlist: Playlist) => {
@@ -227,12 +332,10 @@ export function usePlayer(resolve: (ref: PlaylistRef) => Playlist | undefined) {
         return;
       }
       const first = playlist.tracks[Math.floor(Math.random() * playlist.tracks.length)];
-      orderRef.current = { key: refKey(source), ids: shuffledOrder(playlist, first.id) };
-      stateRef.current = { ...stateRef.current, shuffle: true };
       setState((current) => ({ ...current, shuffle: true }));
       play(source, first);
     },
-    [play],
+    [play, setState],
   );
 
   const toggle = useCallback(() => {
@@ -252,7 +355,7 @@ export function usePlayer(resolve: (ref: PlaylistRef) => Playlist | undefined) {
     } else {
       audio.pause();
     }
-  }, [getAudio]);
+  }, [getAudio, setState]);
 
   const seek = useCallback(
     (seconds: number) => {
@@ -265,7 +368,7 @@ export function usePlayer(resolve: (ref: PlaylistRef) => Playlist | undefined) {
       }
       setState((current) => ({ ...current, time: seconds }));
     },
-    [getAudio],
+    [getAudio, setState],
   );
 
   const previous = useCallback(() => {
@@ -281,12 +384,63 @@ export function usePlayer(resolve: (ref: PlaylistRef) => Playlist | undefined) {
     audio.pause();
     audio.removeAttribute("src");
     audio.load();
-    orderRef.current = null;
+    followRef.current = { source: null, edited: false };
+    baseRef.current = [];
     interactedRef.current = true;
     pendingResumeRef.current = null;
     pendingSeekRef.current = null;
-    setState((current) => ({ ...current, source: null, track: null, playing: false, time: 0 }));
-  }, [getAudio]);
+    setState((current) => ({
+      ...current,
+      source: null,
+      track: null,
+      playing: false,
+      time: 0,
+      queue: [],
+      currentKey: null,
+    }));
+  }, [getAudio, setState]);
+
+  // ---------- Keep the queue in step with its playlist ----------
+
+  useEffect(() => {
+    const { source, edited } = followRef.current;
+    const { queue, currentKey, shuffle } = stateRef.current;
+    const playlist = source ? resolve(source) : undefined;
+    if (!playlist || !currentKey) {
+      return;
+    }
+    const fresh = itemsOf(playlist.tracks);
+    const known = new Set(queue.map((item) => item.key));
+    const added = fresh.filter((item) => !known.has(item.key));
+    let next: QueueItem[];
+    if (edited || shuffle) {
+      // Keep the queue's order; refresh changed tracks, drop removed ones, append new ones.
+      const byKey = new Map(fresh.map((item) => [item.key, item]));
+      const kept = queue
+        .map((item) => (item.key.startsWith("next:") || item.key === currentKey ? item : byKey.get(item.key)))
+        .filter((item): item is QueueItem => Boolean(item));
+      next = [...kept, ...(shuffle ? shuffleItems(added) : added)];
+      baseRef.current = [
+        ...baseRef.current
+          .map((item) => (item.key.startsWith("next:") || item.key === currentKey ? item : byKey.get(item.key)))
+          .filter((item): item is QueueItem => Boolean(item)),
+        ...added,
+      ];
+    } else {
+      next = fresh;
+      if (!fresh.some((item) => item.key === currentKey)) {
+        // The playing track left the playlist: keep it where it was, so Next still works.
+        const old = queue.findIndex((item) => item.key === currentKey);
+        if (old >= 0) {
+          next = [...fresh.slice(0, old), queue[old], ...fresh.slice(old)];
+        }
+      }
+      baseRef.current = next;
+    }
+    if (!sameItems(next, queue)) {
+      setState((current) => ({ ...current, queue: next }));
+    }
+  }, [resolve, setState]);
 
   // ---------- Remember where listening stopped ----------
 
@@ -307,11 +461,15 @@ export function usePlayer(resolve: (ref: PlaylistRef) => Playlist | undefined) {
     }
     pendingResumeRef.current = null;
     pendingSeekRef.current = saved.time > 0 ? saved.time : null;
-    orderRef.current = saved.shuffle ? { key: refKey(saved.source), ids: shuffledOrder(playlist, track.id) } : null;
+    followRef.current = { source: saved.source, edited: false };
+    stateRef.current = { ...stateRef.current, shuffle: Boolean(saved.shuffle) };
+    const queue = fillQueue(playlist.tracks, track);
     setState((current) => ({
       ...current,
       source: saved.source,
       track,
+      currentKey: track.id,
+      queue,
       playing: false,
       buffering: false,
       time: saved.time,
@@ -319,7 +477,7 @@ export function usePlayer(resolve: (ref: PlaylistRef) => Playlist | undefined) {
       error: null,
       shuffle: Boolean(saved.shuffle),
     }));
-  }, []);
+  }, [fillQueue, setState]);
 
   // Load the saved spot: this device's copy right away, the synced one (other devices) when it arrives.
   useEffect(() => {
@@ -439,7 +597,7 @@ export function usePlayer(resolve: (ref: PlaylistRef) => Playlist | undefined) {
         audio.removeEventListener(event, handler);
       }
     };
-  }, [getAudio, step]);
+  }, [getAudio, setState, step]);
 
   // Lock-screen / headphone controls.
   useEffect(() => {
@@ -473,6 +631,10 @@ export function usePlayer(resolve: (ref: PlaylistRef) => Playlist | undefined) {
     toggleShuffle,
     playShuffled,
     firstTrack,
+    playNext,
+    jumpTo,
+    reorderQueue,
+    removeFromQueue,
     clearError: () => setState((current) => ({ ...current, error: null })),
   };
 }

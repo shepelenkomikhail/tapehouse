@@ -1302,3 +1302,86 @@ p {
     color: var(--text);
   }
 }
+
+/* ---------- Player: heart, open-player button, Now playing sheet and queue ---------- */
+
+.player__text {
+  padding: 4px 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+}
+
+.player__controls .heart-button {
+  color: var(--hint);
+}
+
+.player__controls .heart-button--on {
+  color: var(--danger);
+}
+
+/* Phones: shuffle and the queue live in the Now playing sheet, so the song name keeps its room. */
+@media (max-width: 520px) {
+  .player__controls .player__shuffle,
+  .player__controls .player__queue {
+    display: none;
+  }
+}
+
+.now-actions {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+  padding: 4px 16px 12px;
+}
+
+.now-action {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 12px 6px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--bg-secondary);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.2;
+  text-align: center;
+}
+
+.now-action:disabled {
+  opacity: 0.6;
+}
+
+.now-action--on {
+  color: var(--accent);
+}
+
+.now-action--on:first-child {
+  color: var(--danger);
+}
+
+.queue__title {
+  margin: 4px 0 0;
+  padding: 10px 16px 6px;
+  font-size: 15px;
+}
+
+.queue__title small {
+  color: var(--hint);
+  font-weight: 400;
+}
+
+.queue .track__main {
+  padding-left: 4px;
+}
+
+.queue__more {
+  display: block;
+  margin: 8px auto 4px;
+}

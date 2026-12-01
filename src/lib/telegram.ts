@@ -27,6 +27,10 @@ interface TelegramWebApp {
   openTelegramLink(url: string): void;
   openLink?(url: string): void;
   showConfirm?(message: string, callback: (confirmed: boolean) => void): void;
+  /** Bot API 8.0: lets the user pick chats to send a message the bot prepared. */
+  shareMessage?(messageId: string, callback?: (sent: boolean) => void): void;
+  onEvent?(event: string, handler: () => void): void;
+  offEvent?(event: string, handler: () => void): void;
   CloudStorage: TelegramCloudStorage;
   BackButton: {
     show(): void;
@@ -114,4 +118,34 @@ export function openBotChat(botUsername?: string) {
   } else {
     window.open(url, "_blank", "noopener");
   }
+}
+
+/** Whether Telegram can show its own "send to chat" picker for a prepared message. */
+export function canShareMessage() {
+  const webApp = getWebApp();
+  return Boolean(webApp?.shareMessage && webApp.isVersionAtLeast("8.0"));
+}
+
+/** Opens Telegram's chat picker for a prepared message; resolves true if it was sent. */
+export function shareMessage(messageId: string) {
+  return new Promise<boolean>((resolve) => getWebApp()!.shareMessage!(messageId, (sent) => resolve(Boolean(sent))));
+}
+
+/**
+ * Calls `handler` whenever the user comes back to the app: the page becomes visible again, or
+ * Telegram restores a minimized Mini App. Returns a function that stops listening.
+ */
+export function onAppResume(handler: () => void) {
+  const onVisibility = () => {
+    if (document.visibilityState === "visible") {
+      handler();
+    }
+  };
+  document.addEventListener("visibilitychange", onVisibility);
+  const webApp = getWebApp();
+  webApp?.onEvent?.("activated", handler);
+  return () => {
+    document.removeEventListener("visibilitychange", onVisibility);
+    webApp?.offEvent?.("activated", handler);
+  };
 }

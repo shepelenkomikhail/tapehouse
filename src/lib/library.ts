@@ -27,6 +27,8 @@ export interface KnownGroup {
 export interface PersonalLibrary {
   playlists: Playlist[];
   inboxId: string | null;
+  /** The "Favourites" playlist the player's heart fills (created on the first heart). */
+  favoritesId: string | null;
   groups: KnownGroup[];
   /** Chats the user hid; auto-discovery won't add them back. */
   hiddenGroups: string[];
@@ -35,6 +37,7 @@ export interface PersonalLibrary {
 interface LibDoc {
   v: 1;
   inboxId: string | null;
+  favoritesId?: string | null;
   playlists: Omit<Playlist, "tracks">[];
   groups: KnownGroup[];
   hiddenGroups?: string[];
@@ -70,12 +73,13 @@ export async function loadLibraryIndex(): Promise<PersonalLibrary> {
   try {
     const { lib } = await loadDocs<LibDoc>(["lib"]);
     if (!lib) {
-      return { playlists: [], inboxId: null, groups: [], hiddenGroups: [] };
+      return { playlists: [], inboxId: null, favoritesId: null, groups: [], hiddenGroups: [] };
     }
     await prefetchHeaders(lib.playlists.map((playlist) => docName(playlist.id)));
     return {
       playlists: lib.playlists.map((meta) => ({ ...meta, tracks: [] })),
       inboxId: lib.inboxId,
+      favoritesId: lib.favoritesId ?? null,
       groups: lib.groups ?? [],
       hiddenGroups: lib.hiddenGroups ?? [],
     };
@@ -283,6 +287,7 @@ export async function persistLibrary(previous: PersonalLibrary, next: PersonalLi
   const lib: LibDoc = {
     v: 1,
     inboxId: next.inboxId,
+    favoritesId: next.favoritesId,
     playlists: next.playlists.map(({ tracks: _tracks, ...meta }) => meta),
     groups: next.groups,
     hiddenGroups: next.hiddenGroups,

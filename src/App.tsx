@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { applyPlaylistOp, makeId, normalizeEmoji, PlaylistOpError } from "../shared/playlist-ops";
+import { applyPlaylistOp, createPlaylist as newPlaylist, makeId, normalizeEmoji, PlaylistOpError } from "../shared/playlist-ops";
 import type { GroupLibrary, Playlist, PlaylistOp, SessionUser, Track } from "../shared/types";
 import { Home, type GroupView } from "./components/Home";
 import { Cover } from "./components/Cover";
@@ -9,7 +9,8 @@ import { FindMusicSheet } from "./components/FindMusicSheet";
 import { InfoSheet } from "./components/InfoSheet";
 import { MergeSheet, type PlaylistChoice } from "./components/MergeSheet";
 import { DuplicatesSheet } from "./components/DuplicatesSheet";
-import { fileKey } from "./lib/duplicates";
+import { fileKey, sameSong, songName } from "./lib/duplicates";
+import { NowPlayingSheet } from "./components/NowPlayingSheet";
 import { PlayerBar } from "./components/PlayerBar";
 import { PlaylistScreen } from "./components/PlaylistScreen";
 import { Sheet, SheetButton } from "./components/Sheet";
@@ -26,7 +27,17 @@ import {
   type PersonalLibrary,
   type PlaylistLoader,
 } from "./lib/library";
-import { confirmAction, getStartParam, getWebApp, haptic, initTelegram, openBotChat } from "./lib/telegram";
+import {
+  canShareMessage,
+  confirmAction,
+  getStartParam,
+  getWebApp,
+  haptic,
+  initTelegram,
+  onAppResume,
+  openBotChat,
+  shareMessage,
+} from "./lib/telegram";
 
 type Target = { kind: "personal" } | { kind: "group"; chatId: string };
 type SheetState =
@@ -39,7 +50,9 @@ type SheetState =
   | { type: "rename"; ref: PlaylistRef }
   | { type: "import"; chatId: string }
   | { type: "info" }
-  | { type: "find" };
+  | { type: "find" }
+  /** The full player: what's playing, heart, share and the queue. */
+  | { type: "now" };
 
 const MAX_SEND = 100;
 /** Most tracks one group request accepts (see api/group.ts); bigger copies go in batches. */
@@ -92,12 +105,18 @@ export default function App() {
   // ---------- Data access ----------
 
   /**
-   * "All music": every track of every personal and shared playlist, each file once, newest first.
-   * Built on the fly, so it never costs storage and is always up to date.
+   * "All music": every song of every personal and shared playlist once, newest first. A song in
+   * several playlists counts once, even as different files (same title + performer, about the
+   * same length). Built on the fly, so it never costs storage and is always up to date.
+   *
+   * Each song gets an id of its own ("all:…") that doesn't depend on which copy is shown, so the
+   * player keeps its place while playlists are still loading and copies come and go.
    */
   const allMusic = useMemo<Playlist>(() => {
-    const seen = new Set<string>();
-    const tracks: Track[] = [];
+    type Entry = { track: Track; index: number; time: number; length: number };
+    const byFile = new Map<string, Entry>();
+    const byName = new Map<string, Entry[]>();
+    const tracks: Entry[] = [];
     const sources = [
       ...(library?.playlists ?? []),
       ...(library?.groups ?? []).flatMap((known) => {
@@ -107,16 +126,31 @@ export default function App() {
     ];
     for (const playlist of sources) {
       for (const track of playlist.tracks) {
-        if (!seen.has(trackKey(track))) {
-          seen.add(trackKey(track));
-          tracks.push(track);
+        const file = fileKey(track);
+        const time = Date.parse(track.addedAt) || 0;
+        const name = songName(track);
+        const named = name ? byName.get(name) : undefined;
+        const near = (entry: Entry) => !entry.length || !track.durationSec || Math.abs(entry.length - track.durationSec) <= 3;
+        const same = byFile.get(file) ?? named?.find(near);
+        if (same) {
+          // Another copy of a song already listed: it counts from when the song first arrived,
+          // so copying it somewhere (e.g. into Favourites) doesn't move it to the top.
+          same.time = Math.min(same.time, time);
+          byFile.set(file, same);
+          continue;
+        }
+        // The first song with a name owns the name-based id; a different-length song of the same
+        // name (e.g. a live version) is told apart by its file.
+        const id = name && !named ? `all:${name}` : `all:${file}`;
+        const entry: Entry = { track: { ...track, id }, index: tracks.length, time, length: track.durationSec };
+        tracks.push(entry);
+        byFile.set(file, entry);
+        if (name) {
+          byName.set(name, [...(named ?? []), entry]);
         }
       }
     }
-    const ordered = tracks
-      .map((track, index) => ({ track, index, time: Date.parse(track.addedAt) || 0 }))
-      .sort((a, b) => b.time - a.time || a.index - b.index)
-      .map(({ track }) => track);
+    const ordered = tracks.sort((a, b) => b.time - a.time || a.index - b.index).map(({ track }) => track);
     return { id: "all", title: "All music", description: "", accent: "#5b5bd6", createdAt: "", updatedAt: "", tracks: ordered };
   }, [library?.playlists, library?.groups, groups]);
 
@@ -211,8 +245,13 @@ export default function App() {
         }
         try {
           const playlists = applyPlaylistOp(current.playlists, op);
-          const inboxDeleted = op.op === "deletePlaylist" && op.playlistId === current.inboxId;
-          commitPersonal({ ...current, playlists, inboxId: inboxDeleted ? null : current.inboxId });
+          const deleted = op.op === "deletePlaylist" ? op.playlistId : null;
+          commitPersonal({
+            ...current,
+            playlists,
+            inboxId: deleted === current.inboxId ? null : current.inboxId,
+            favoritesId: deleted === current.favoritesId ? null : current.favoritesId,
+          });
           return playlists;
         } catch (error) {
           notify(error instanceof PlaylistOpError ? error.message : errorText(error), true);
@@ -259,6 +298,64 @@ export default function App() {
     );
     return loader ? Promise.all(ids.map((id) => loader.whenLoaded(id))).then(() => undefined) : Promise.resolve();
   };
+
+  /**
+   * Moves tracks the bot collected into the Inbox playlist, saves it to CloudStorage, and only then
+   * clears them on the server. Runs at startup and whenever the app checks for new tracks.
+   */
+  const absorbing = useRef(false);
+  /** When saving new tracks last failed; checks while the app is open pause for a while after. */
+  const absorbFailedAt = useRef(0);
+  const absorbInbox = useCallback(
+    async (inbox: Track[]) => {
+      if (inbox.length === 0 || absorbing.current || !libraryRef.current || !loaderRef.current) {
+        return;
+      }
+      absorbing.current = true;
+      try {
+        // Adding to the Inbox needs its existing tracks first (to skip duplicates and keep them all).
+        if (libraryRef.current?.inboxId) {
+          await loaderRef.current.whenLoaded(libraryRef.current.inboxId);
+        }
+        const merged = mergeInbox(libraryRef.current!, inbox, {
+          title: tRef.current("inbox.title"),
+          description: tRef.current("inbox.description"),
+        });
+        const previous = libraryRef.current!;
+        libraryRef.current = merged.library;
+        setLibrary(merged.library);
+        let step = "persist";
+        try {
+          // Only clear the server inbox once the tracks are safely in CloudStorage.
+          await persistLibrary(previous, merged.library);
+          step = "ack";
+          await api.ackInbox(inbox.map((track) => track.id));
+          if (merged.added > 0) {
+            notify(tRef.current("toast.newTracks", { count: countRef.current(merged.added, "unit.newTrack") }));
+          }
+        } catch (error) {
+          console.error("Inbox save failed", error);
+          absorbFailedAt.current = Date.now();
+          notify(tRef.current("toast.inboxSaveFailed", { detail: errorText(error) }), true);
+          // Send the exact failure to the server log so it can be diagnosed.
+          const webApp = getWebApp();
+          const selfTest = step === "persist" ? await cloudSelfTest().catch((e) => String(e)) : "skipped";
+          void api
+            .report(`inbox-${step}`, error instanceof Error ? `${error.name}: ${error.message}` : String(error), {
+              version: webApp?.version ?? null,
+              platform: webApp?.platform ?? null,
+              tracks: inbox.length,
+              playlists: previous.playlists.length,
+              selfTest,
+            })
+            .catch(() => undefined);
+        }
+      } finally {
+        absorbing.current = false;
+      }
+    },
+    [notify, errorText],
+  );
 
   // ---------- Startup ----------
 
@@ -350,44 +447,7 @@ export default function App() {
         return;
       }
 
-      if (inbox.length > 0) {
-        // Adding to the Inbox needs its existing tracks first (to skip duplicates and keep them all).
-        if (libraryRef.current?.inboxId) {
-          await loaderRef.current.whenLoaded(libraryRef.current.inboxId);
-        }
-        const merged = mergeInbox(libraryRef.current!, inbox, {
-          title: tRef.current("inbox.title"),
-          description: tRef.current("inbox.description"),
-        });
-        const previous = libraryRef.current!;
-        libraryRef.current = merged.library;
-        setLibrary(merged.library);
-        let step = "persist";
-        try {
-          // Only clear the server inbox once the tracks are safely in CloudStorage.
-          await persistLibrary(previous, merged.library);
-          step = "ack";
-          await api.ackInbox(inbox.map((track) => track.id));
-          if (merged.added > 0) {
-            notify(tRef.current("toast.newTracks", { count: countRef.current(merged.added, "unit.newTrack") }));
-          }
-        } catch (error) {
-          console.error("Inbox save failed", error);
-          notify(tRef.current("toast.inboxSaveFailed", { detail: errorText(error) }), true);
-          // Send the exact failure to the server log so it can be diagnosed.
-          const webApp = getWebApp();
-          const selfTest = step === "persist" ? await cloudSelfTest().catch((e) => String(e)) : "skipped";
-          void api
-            .report(`inbox-${step}`, error instanceof Error ? `${error.name}: ${error.message}` : String(error), {
-              version: webApp?.version ?? null,
-              platform: webApp?.platform ?? null,
-              tracks: inbox.length,
-              playlists: previous.playlists.length,
-              selfTest,
-            })
-            .catch(() => undefined);
-        }
-      }
+      await absorbInbox(inbox);
 
       const startParam = getStartParam();
       // g<chatId> opens a chat's playlists; i<chatId> (from the "bot added" message) also opens the import.
@@ -428,7 +488,42 @@ export default function App() {
         }
       }
     })();
-  }, [commitPersonal, loadGroup, notify, errorText]);
+  }, [absorbInbox, commitPersonal, loadGroup, notify, errorText]);
+
+  // New tracks sent to the bot (or posted in groups) show up without restarting the app: check
+  // whenever the user comes back to it, and every 30 s while it's open.
+  const ready = Boolean(session && library) && !fatal;
+  useEffect(() => {
+    if (!ready) {
+      return;
+    }
+    let lastGroupRefresh = Date.now();
+    const check = (andGroups: boolean) => {
+      if (document.visibilityState === "hidden") {
+        return;
+      }
+      if (Date.now() - absorbFailedAt.current > 5 * 60_000) {
+        api
+          .getInbox(true)
+          .then((response) => absorbInbox(response.inbox))
+          .catch(() => undefined);
+      }
+      if (andGroups && Date.now() - lastGroupRefresh > 20_000) {
+        lastGroupRefresh = Date.now();
+        for (const group of libraryRef.current?.groups ?? []) {
+          if (groupsRef.current[group.chatId]?.status === "ready") {
+            void refreshGroup(group.chatId);
+          }
+        }
+      }
+    };
+    const stopListening = onAppResume(() => check(true));
+    const timer = window.setInterval(() => check(false), 30_000);
+    return () => {
+      stopListening();
+      window.clearInterval(timer);
+    };
+  }, [ready, absorbInbox, refreshGroup]);
 
   // Telegram's native back button mirrors our in-app back arrow on phones.
   useEffect(() => {
@@ -550,6 +645,85 @@ export default function App() {
     if (after) {
       const title = titleOf(ref) || after.title;
       notify(after.tracks.length > before ? t("toast.addedTo", { title }) : t("toast.alreadyIn", { title }));
+    }
+  };
+
+  /** Puts a track right after the playing one; with nothing playing, plays it from its playlist. */
+  const playNext = (ref: PlaylistRef, track: Track) => {
+    setSheet(null);
+    if (player.playNext(track)) {
+      haptic.tap();
+      notify(t("toast.playNext", { title: track.title }));
+    } else {
+      player.play(ref, track);
+    }
+  };
+
+  const favourites = library?.favoritesId
+    ? library.playlists.find((playlist) => playlist.id === library.favoritesId)
+    : undefined;
+  const isFavourite = (track: Track | null) => !!track && !!favourites?.tracks.some((item) => sameSong(item, track));
+
+  /** The heart: adds the song to "Favourites" (created on first use) or removes every copy of it. */
+  const toggleFavourite = async (track: Track) => {
+    haptic.tap();
+    const lib = libraryRef.current;
+    if (!lib) {
+      return;
+    }
+    let favId = lib.favoritesId && lib.playlists.some((playlist) => playlist.id === lib.favoritesId) ? lib.favoritesId : null;
+    if (favId) {
+      await loaderRef.current?.whenLoaded(favId);
+      const fav = libraryRef.current?.playlists.find((playlist) => playlist.id === favId);
+      const copies = fav?.tracks.filter((item) => sameSong(item, track)) ?? [];
+      if (copies.length > 0) {
+        const result = await runOp({ kind: "personal" }, { op: "removeTracks", playlistId: favId, trackIds: copies.map((item) => item.id) });
+        if (result) {
+          notify(t("toast.favRemoved"));
+        }
+        return;
+      }
+    } else {
+      const current = libraryRef.current!;
+      const created = { ...newPlaylist(t("fav.title"), t("fav.description"), current.playlists.length), emoji: "❤️" };
+      commitPersonal({ ...current, playlists: [created, ...current.playlists], favoritesId: created.id });
+      favId = created.id;
+    }
+    const result = await runOp({ kind: "personal" }, { op: "addTracks", playlistId: favId!, tracks: [track] });
+    if (result) {
+      notify(t("toast.favAdded"));
+    }
+  };
+
+  /**
+   * Shares the mp3 with Telegram's own chat picker. Older Telegram apps (or a failure) fall back
+   * to the bot sending the file into the user's chat, from where it can be forwarded.
+   */
+  const [sharing, setSharing] = useState(false);
+  const shareTrack = async (track: Track) => {
+    setSharing(true);
+    try {
+      if (canShareMessage()) {
+        let prepared: string | null = null;
+        try {
+          prepared = (await api.prepareShare(track)).id;
+        } catch (error) {
+          console.warn("Share picker unavailable, sending to the chat instead", error);
+        }
+        if (prepared) {
+          setSharing(false);
+          if (await shareMessage(prepared)) {
+            notify(t("toast.shared"));
+          }
+          return;
+        }
+      }
+      await api.sendToChat("", [track]);
+      notify(t("toast.shareFallback"));
+    } catch (error) {
+      notify(errorText(error), true);
+    } finally {
+      setSharing(false);
     }
   };
 
@@ -803,11 +977,12 @@ export default function App() {
             isPlaying={player.state.playing}
             busy={busy}
             onBack={() => setView(null)}
-            onPlay={(track) => {
+            onPlay={(track, found) => {
               if (player.state.track?.id === track.id && sameRef(player.state.source, view)) {
                 player.toggle();
               } else {
-                player.play(view, track);
+                // Picked from search results: the queue is just the songs found.
+                player.play(view, track, found ? { tracks: found } : undefined);
               }
             }}
             onPlayAll={() => {
@@ -840,6 +1015,9 @@ export default function App() {
 
       <PlayerBar
         state={player.state}
+        favourite={isFavourite(player.state.track)}
+        onFavourite={() => player.state.track && void toggleFavourite(player.state.track)}
+        onOpen={() => setSheet({ type: "now" })}
         onToggle={player.toggle}
         onNext={player.next}
         onPrevious={player.previous}
@@ -850,8 +1028,39 @@ export default function App() {
         }}
       />
 
+      {sheet?.type === "now" && player.state.track ? (
+        <NowPlayingSheet
+          state={player.state}
+          sourceTitle={player.state.source ? titleOf(player.state.source) : ""}
+          favourite={isFavourite(player.state.track)}
+          sharing={sharing}
+          onFavourite={() => player.state.track && void toggleFavourite(player.state.track)}
+          onShare={() => player.state.track && void shareTrack(player.state.track)}
+          onShuffle={() => {
+            haptic.select();
+            player.toggleShuffle();
+          }}
+          onJump={(key) => {
+            haptic.tap();
+            player.jumpTo(key);
+          }}
+          onReorder={(keys) => {
+            haptic.tap();
+            player.reorderQueue(keys);
+          }}
+          onRemove={(key) => {
+            haptic.tap();
+            player.removeFromQueue(key);
+          }}
+          onClose={() => setSheet(null)}
+        />
+      ) : null}
+
       {sheet?.type === "track" ? (
         <Sheet title={sheet.track.title} subtitle={sheet.track.performer} onClose={() => setSheet(null)}>
+          <SheetButton icon={<Icon name="playNext" />} onClick={() => playNext(sheet.ref, sheet.track)}>
+            {t("sheet.playNext")}
+          </SheetButton>
           <SheetButton icon={<Icon name="copy" />} onClick={() => setSheet({ ...sheet, type: "copy" })}>
             {t("sheet.addToPlaylist")}
           </SheetButton>

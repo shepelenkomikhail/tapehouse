@@ -38,7 +38,8 @@ interface PlaylistScreenProps {
   emptyText?: string;
   busy: string | null;
   onBack: () => void;
-  onPlay: (track: Track) => void;
+  /** `found` is set when the track was picked from search results: they become the queue. */
+  onPlay: (track: Track, found?: Track[]) => void;
   onPlayAll: () => void;
   onShuffle: () => void;
   onReorder: (trackIds: string[]) => void;
@@ -66,7 +67,6 @@ export function PlaylistScreen(props: PlaylistScreenProps) {
   // The parent passes new callbacks on every render; rows get stable ones that read the latest.
   const propsRef = useRef(props);
   propsRef.current = props;
-  const onPlay = useCallback((track: Track) => propsRef.current.onPlay(track), []);
   const onMore = useCallback((track: Track) => propsRef.current.onTrackMore(track), []);
 
   const query = filter.trim().toLowerCase();
@@ -79,6 +79,9 @@ export function PlaylistScreen(props: PlaylistScreenProps) {
         : playlist.tracks,
     [playlist.tracks, query],
   );
+  const foundRef = useRef<Track[] | undefined>(undefined);
+  foundRef.current = query ? visible : undefined;
+  const onPlay = useCallback((track: Track) => propsRef.current.onPlay(track, foundRef.current), []);
   const positions = useMemo(() => new Map(playlist.tracks.map((track, index) => [track.id, index])), [playlist.tracks]);
   const seconds = useMemo(() => playlist.tracks.reduce((sum, track) => sum + track.durationSec, 0), [playlist.tracks]);
   const shown = useMemo(() => visible.slice(0, limit), [visible, limit]);

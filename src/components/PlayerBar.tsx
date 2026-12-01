@@ -5,14 +5,18 @@ import { Icon } from "./Icon";
 
 interface PlayerBarProps {
   state: PlayerState;
+  favourite: boolean;
   onToggle: () => void;
   onNext: () => void;
   onPrevious: () => void;
   onSeek: (seconds: number) => void;
   onShuffle: () => void;
+  onFavourite: () => void;
+  /** Opens the full player: the queue, sharing and more. */
+  onOpen: () => void;
 }
 
-export function PlayerBar({ state, onToggle, onNext, onPrevious, onSeek, onShuffle }: PlayerBarProps) {
+export function PlayerBar({ state, favourite, onToggle, onNext, onPrevious, onSeek, onShuffle, onFavourite, onOpen }: PlayerBarProps) {
   const { t } = useI18n();
   if (!state.track) {
     return null;
@@ -35,15 +39,25 @@ export function PlayerBar({ state, onToggle, onNext, onPrevious, onSeek, onShuff
         style={{ "--progress": `${progress * 100}%` } as React.CSSProperties}
       />
       <div className="player__row">
-        <div className="player__text">
+        <button className="player__text" type="button" onClick={onOpen} aria-label={t("player.open")} title={t("player.open")}>
           <strong>{state.track.title}</strong>
           <span>
             {state.track.performer} · {formatDuration(state.time)} / {formatDuration(duration)}
           </span>
-        </div>
+        </button>
         <div className="player__controls">
           <button
-            className={`icon-button shuffle-button${state.shuffle ? " shuffle-button--on" : ""}`}
+            className={`icon-button heart-button${favourite ? " heart-button--on" : ""}`}
+            type="button"
+            aria-label={t(favourite ? "fav.remove" : "fav.add")}
+            aria-pressed={favourite}
+            title={t(favourite ? "fav.remove" : "fav.add")}
+            onClick={onFavourite}
+          >
+            <Icon name={favourite ? "heartFilled" : "heart"} size={20} />
+          </button>
+          <button
+            className={`icon-button shuffle-button player__shuffle${state.shuffle ? " shuffle-button--on" : ""}`}
             type="button"
             aria-label={t("player.shuffle")}
             aria-pressed={state.shuffle}
@@ -65,6 +79,9 @@ export function PlayerBar({ state, onToggle, onNext, onPrevious, onSeek, onShuff
           </button>
           <button className="icon-button" type="button" aria-label={t("player.next")} onClick={onNext}>
             <Icon name="next" />
+          </button>
+          <button className="icon-button player__queue" type="button" aria-label={t("player.queue")} title={t("player.queue")} onClick={onOpen}>
+            <Icon name="queue" size={20} />
           </button>
         </div>
       </div>
