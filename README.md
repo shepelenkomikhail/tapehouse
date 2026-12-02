@@ -4,7 +4,7 @@ A Telegram Mini App + bot that gives Telegram music real playlists: collect trac
 playlists, reorder, smart-shuffle, play them in the app, or send them back to a chat for Telegram's
 own player. Works on phone and desktop Telegram. Your Telegram account is your login.
 
-Live: https://tapehouse.shepelenkomykhailo.com · Bot: [@tapehouse_bot](https://t.me/tapehouse_bot)
+Live: https://tapehouse-telegram-playlist.vercel.app · Bot: [@tapehouse_bot](https://t.me/tapehouse_bot)
 
 ## How it works
 
